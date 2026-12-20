@@ -86,3 +86,43 @@ CREATE TABLE IF NOT EXISTS messages (
     FOREIGN KEY (sender_id) REFERENCES users(id) ON DELETE CASCADE,
     FOREIGN KEY (receiver_id) REFERENCES users(id) ON DELETE CASCADE
 );
+
+-- 8. AI model predictions
+CREATE TABLE IF NOT EXISTS predictions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at DATETIME NOT NULL,
+    teacher_id INTEGER,
+    student_id INTEGER,
+    input_data TEXT NOT NULL,
+    model_name TEXT NOT NULL,
+    prediction TEXT NOT NULL CHECK(prediction IN ('good', 'average', 'at_risk')),
+    probability REAL NOT NULL CHECK(probability >= 0 AND probability <= 1),
+    FOREIGN KEY (teacher_id) REFERENCES users(id) ON DELETE SET NULL,
+    FOREIGN KEY (student_id) REFERENCES users(id) ON DELETE SET NULL
+);
+
+-- 9. Student data used by the AI prediction (filled by the student in the profile)
+CREATE TABLE IF NOT EXISTS student_profiles (
+    user_id INTEGER PRIMARY KEY,
+    age_band VARCHAR(10) CHECK(age_band IN ('0-35', '35-55', '55<=')),
+    highest_education VARCHAR(40) CHECK(highest_education IN ('No Formal quals', 'Lower Than A Level',
+        'A Level or Equivalent', 'HE Qualification', 'Post Graduate Qualification')),
+    gender VARCHAR(1) CHECK(gender IN ('F', 'M')),
+    disability VARCHAR(1) CHECK(disability IN ('N', 'Y')),
+    updated_at DATETIME NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
+-- 10. Student activity on the platform (course lessons viewed, materials opened)
+CREATE TABLE IF NOT EXISTS activity_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    student_id INTEGER NOT NULL,
+    course_id INTEGER NOT NULL,
+    material_id INTEGER,
+    event_type VARCHAR(20) CHECK(event_type IN ('LESSON_VIEW', 'MATERIAL_OPEN')) NOT NULL,
+    created_at DATETIME NOT NULL,
+    FOREIGN KEY (student_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE,
+    FOREIGN KEY (material_id) REFERENCES materials(id) ON DELETE SET NULL
+);
+CREATE INDEX IF NOT EXISTS idx_activity_student_course ON activity_log(student_id, course_id, created_at);

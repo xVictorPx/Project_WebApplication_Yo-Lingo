@@ -1,6 +1,6 @@
 # Yo-Lingo Platform – Platforma E-learningowa do Nauki Języków
 
-**Zespół:** Alicja Radłowska, Wiktor Patajewicz
+**Zespół:** Alicja Kudła, Wiktor Patajewicz
 **Technologia:** Python 3 · Flask · SQLite · Jinja2 · HTML/CSS
 
 ---
@@ -22,7 +22,8 @@ obsługuje trzy role użytkowników, z których każda ma dedykowany panel:
 | Warstwa | Technologia |
 |---|---|
 | Backend / logika | Python 3, Flask 3 |
-| Baza danych | SQLite 3 (7 tabel relacyjnych) |
+| Baza danych | SQLite 3 (10 tabel relacyjnych) |
+| Model AI | scikit-learn (Gradient Boosting), pandas, joblib |
 | Szablony / widoki | Jinja2 (autoescaping → ochrona przed XSS) |
 | Interfejs | HTML5 + CSS3 (Google Fonts: Space Grotesk, Bebas Neue) |
 | Bezpieczeństwo | `werkzeug.security` – haszowanie haseł (scrypt) |
@@ -45,19 +46,29 @@ obsługuje trzy role użytkowników, z których każda ma dedykowany panel:
 projekt/
 │
 ├── app.py             # Serwer Flask – cała logika aplikacji (routing, walidacja, DB)
-├── schema.sql         # Skrypt tworzący strukturę bazy (7 tabel)
+├── schema.sql         # Skrypt tworzący strukturę bazy (10 tabel)
 ├── requirements.txt   # Lista zależności Pythona
 ├── .gitignore         # Pliki ignorowane przez git (venv, baza, cache)
 ├── yo_lingo.db        # Plik bazy SQLite (generowany automatycznie przy 1. starcie)
 ├── css/
 │   ├── style.css      # Globalny arkusz stylów
 │   └── logo.svg       # Logo aplikacji
-└── templates/
-    ├── index.html     # Strona główna – wyszukiwarka i lista kursów
-    ├── login.html     # Logowanie, rejestracja, reset hasła
-    ├── student.html   # Panel słuchacza
-    ├── teacher.html   # Panel lektora
-    └── admin.html     # Panel administratora
+├── templates/
+│   ├── index.html     # Strona główna – wyszukiwarka i lista kursów
+│   ├── login.html     # Logowanie, rejestracja, reset hasła
+│   ├── student.html   # Panel słuchacza
+│   ├── teacher.html   # Panel lektora
+│   ├── prediction.html # Prognoza AI: formularz, wynik, historia prognoz
+│   └── admin.html     # Panel administratora
+├── ml/
+│   ├── features.py    # cechy, klasy i preprocessing modelu
+│   ├── models/        # model.joblib i model_info.json
+│   ├── 01_data_preparation.ipynb  # Etap 1: przygotowanie danych
+│   └── 02_model_training.ipynb    # Etap 2 i 3: trenowanie i wybór modelu
+├── scripts/
+│   └── seed_demo_data.py  # dane przykładowe
+└── tests/
+    └── test_prediction.py  # testy T01-T09 modułu AI
 ```
 
 ## 5. Instalacja i uruchomienie
@@ -111,6 +122,14 @@ Hasło dla wszystkich kont: **`password`**
 | Administrator | `admin@yo-lingo.pl` |
 | Lektor | `marta.nowak@lektor.pl` |
 | Słuchacz | `jan.kowalski@student.pl` |
+
+### Dane przykładowe
+
+Skrypt `scripts/seed_demo_data.py` dodaje do bazy 14 słuchaczy (np. `anna.wisniewska@student.pl`, hasło też `password`), ich zapisy na kursy z postępem i płatnościami, wiadomości do lektorów, prognozy modelu AI oraz profile słuchaczy i historię ich aktywności w kursach. Prognozy liczy prawdziwy model na danych studentów ze zbioru testowego OULAD, większość z nich jest w historii lektora Marty Nowak. Skrypt uruchamia się raz, z folderu aplikacji; ponowne uruchomienie niczego nie dubluje.
+
+```powershell
+python scripts/seed_demo_data.py
+```
 
 ## 7. Operacje na danych (CRUD)
 
@@ -186,3 +205,79 @@ Edycja danych konta dla każdej roli (UC-12). Dwa formularze: aktualizacja imien
 
 <img width="1919" height="914" alt="image" src="https://github.com/user-attachments/assets/c3a528d5-571f-473d-970a-3cd3814fc851" />
 
+
+## 9. Moduł AI: prognoza sukcesu słuchacza
+
+Lektor może sprawdzić, jak prawdopodobnie zakończy się kurs dla jego słuchacza. Model przewiduje jedną z trzech klas na podstawie danych z pierwszych 90 dni kursu:
+
+| Klasa | Znaczenie |
+|---|---|
+| dobre wyniki (`good`) | kurs zaliczony z wyróżnieniem |
+| przeciętne wyniki (`average`) | kurs zaliczony |
+| wymaga wsparcia (`at_risk`) | ryzyko niezaliczenia albo rezygnacji |
+
+Model (Gradient Boosting, F1-macro 0,597 na zbiorze testowym) został wytrenowany na zbiorze Open University Learning Analytics Dataset (OULAD, licencja CC BY 4.0). Dane pochodzą z brytyjskich kursów uniwersyteckich prowadzonych zdalnie, więc w Yo-Lingo model ma charakter demonstracyjny. Szczegóły przygotowania danych i wyboru modelu są w notebookach w folderze `ml/`.
+
+Przygotowane dane (`ml/data/prepared_data.csv`, `train.csv`, `test.csv`) są w repozytorium, więc notebook `02_model_training.ipynb` działa od razu. Notebook `01_data_preparation.ipynb` potrzebuje surowych danych OULAD (ok. 450 MB): archiwum https://archive.ics.uci.edu/static/public/349/open+university+learning+analytics+dataset.zip trzeba rozpakować do `ml/data/oulad/`.
+
+### Widok Prognoza AI (/teacher/prediction)
+
+- formularz z danymi słuchacza: wiek, płeć, wykształcenie, niepełnosprawność, liczba wcześniejszych podejść, punkty kursów, termin zapisu, a także wyniki i aktywność do 90. dnia kursu,
+- walidacja po stronie serwera: wymagane pola, typy, zakresy, dozwolone kategorie i spójność danych (np. wynik większy od 0 wymaga oddanej pracy). Przy błędzie wyświetla się komunikat i predykcja nie jest wykonywana,
+- wynik: przewidywana klasa, jej opis, prawdopodobieństwo w procentach i prawdopodobieństwa wszystkich klas,
+- historia prognoz lektora z filtrowaniem po klasie, sortowaniem i eksportem do CSV (`/teacher/predictions.csv`).
+
+Model jest wczytywany z pliku `ml/models/model.joblib` przy starcie aplikacji, bez ponownego trenowania. Zapisany Pipeline zawiera też preprocessing, więc dane z formularza przechodzą dokładnie te same przekształcenia co przy trenowaniu. Jeśli pliku modelu brakuje, aplikacja działa dalej, a widok prognozy pokazuje komunikat o niedostępnym modelu.
+
+### Dane z platformy
+
+Część pól formularza Yo-Lingo zna sama, więc lektor nie musi ich przepisywać:
+
+- słuchacz w "Moim profilu" uzupełnia opcjonalne dane do prognozy: wiek, wykształcenie, płeć i niepełnosprawność (tabela `student_profiles`),
+- aplikacja zapisuje aktywność słuchacza w kursie: każde wejście na stronę lekcji i każde otwarcie materiału (tabela `activity_log`). Materiały otwierają się przez trasę `/material/<id>/open`, która zapisuje zdarzenie i przekierowuje do materiału,
+- w widoku prognozy lektor wybiera słuchacza i kurs, a przycisk "Pobierz dane z platformy" wypełnia 6 z 12 pól: 4 pola z profilu oraz liczbę kliknięć i dni z aktywnością w pierwszych 90 dniach od zapisu na kurs. Pola z platformy są oznaczone i można je poprawić,
+- pozostałe pola (wyniki prac, liczba podejść, punkty, termin zapisu) lektor wpisuje ręcznie, bo Yo-Lingo nie ma jeszcze prac i ocen.
+
+Lektor widzi dane tylko swoich kursów, a słuchacz może otworzyć tylko materiały kursów, na które jest zapisany. Model był uczony na danych OULAD, więc liczby z Yo-Lingo nie mają tej samej skali; w aplikacji prognoza ma charakter demonstracyjny.
+
+### Tabela `predictions`
+
+| Pole | Typ | Znaczenie |
+|---|---|---|
+| id | INTEGER | klucz główny |
+| created_at | DATETIME | data i czas wykonania prognozy |
+| teacher_id | INTEGER | lektor, który wykonał prognozę (klucz obcy do `users`) |
+| student_id | INTEGER | słuchacz, którego dotyczy prognoza, opcjonalnie (klucz obcy do `users`) |
+| input_data | TEXT (JSON) | komplet danych wejściowych z formularza |
+| model_name | TEXT | nazwa modelu i data jego trenowania |
+| prediction | TEXT | przewidywana klasa: `good`, `average` albo `at_risk` |
+| probability | REAL | prawdopodobieństwo przewidywanej klasy w skali 0-1 |
+
+Tabela jest w `schema.sql`. Przy każdym starcie aplikacja wykonuje schemat z `CREATE TABLE IF NOT EXISTS`, więc w istniejącej bazie brakująca tabela zostaje dodana bez utraty danych. Zapis używa zapytań parametryzowanych, a błąd bazy jest obsługiwany: aplikacja informuje, że prognozy nie zapisano.
+
+Tabele dla danych z platformy:
+
+| Tabela | Pola |
+|---|---|
+| `student_profiles` | user_id (klucz główny i obcy do `users`), age_band, highest_education, gender, disability, updated_at |
+| `activity_log` | id, student_id, course_id, material_id, event_type (`LESSON_VIEW` albo `MATERIAL_OPEN`), created_at |
+
+### Testy (T01-T09)
+
+```powershell
+python -m unittest tests.test_prediction -v
+```
+
+Testy działają na tymczasowej kopii bazy, więc nie zmieniają `yo_lingo.db`.
+
+| ID | Przypadek testowy | Oczekiwany rezultat | Rzeczywisty rezultat | Status |
+|---|---|---|---|---|
+| T01 | Uruchomienie aplikacji z plikiem modelu | Model zostaje wczytany bez treningu | model Gradient Boosting wczytany z `model.joblib` | OK |
+| T02 | Poprawne, nowe dane wejściowe | Wyświetlana jest klasa i jej prawdopodobieństwo | wyświetlono "wymaga wsparcia", 46% | OK |
+| T03 | Puste pole lub typ niezgodny z wymaganiami | Czytelny komunikat, brak niepoprawnej predykcji | komunikaty o wymaganym polu i o liczbie, brak wyniku i zapisu | OK |
+| T04 | Wartość poza zakresem lub niedozwolona kategoria | Walidacja odrzuca błędne dane | odrzucono wynik 150 i kategorię spoza listy, brak zapisu | OK |
+| T05 | Poprawnie wykonana predykcja | W bazie zapisano wszystkie wymagane informacje | rekord z datą, nazwą modelu, klasą, prawdopodobieństwem i danymi w JSON | OK |
+| T06 | Ponowne uruchomienie aplikacji | Zapisany rekord pozostaje dostępny | po ponownej inicjalizacji bazy rekordy nadal są w bazie i w historii | OK |
+| T07 | Brak pliku modelu lub błąd bazy danych | Aplikacja obsługuje błąd, nie ogłasza sukcesu zapisu | komunikat o niedostępnym modelu; przy błędzie bazy komunikat o nieudanym zapisie | OK |
+| T08 | Pobranie danych z platformy | Formularz wypełnia się danymi z profilu i aktywności | wypełniono 6 z 12 pól: profil słuchacza, 2 zdarzenia, 1 aktywny dzień | OK |
+| T09 | Dostęp do danych z platformy | Brak dostępu do cudzych kursów i materiałów | materiał z niezapisanego kursu zablokowany i niezalogowany; dane obcego kursu niedostępne | OK |
