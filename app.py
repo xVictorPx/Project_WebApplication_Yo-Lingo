@@ -1,17 +1,30 @@
 import os
 import re
+import csv
+import io
+import json
 import sqlite3
 import random
 import string
-from flask import Flask, render_template, request, redirect, url_for, session, flash, g
+from datetime import datetime, timedelta
+
+import joblib
+import pandas as pd
+from flask import Flask, Response, render_template, request, redirect, url_for, session, flash, g
 from werkzeug.security import generate_password_hash, check_password_hash
+
+from ml import features as ft
 
 app = Flask(__name__, static_folder='css', static_url_path='/css')
 # Klucz sesji pobierany ze zmiennej środowiskowej; losowy fallback dla developmentu.
 app.secret_key = os.environ.get('YO_LINGO_SECRET_KEY', os.urandom(32).hex())
 # Szablony Jinja przeładowywane przy każdej zmianie pliku (bez restartu serwera).
 app.config['TEMPLATES_AUTO_RELOAD'] = True
-DATABASE = 'yo_lingo.db'
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DATABASE = os.path.join(BASE_DIR, 'yo_lingo.db')
+SCHEMA_PATH = os.path.join(BASE_DIR, 'schema.sql')
+MODEL_PATH = os.path.join(BASE_DIR, 'ml', 'models', 'model.joblib')
+MODEL_INFO_PATH = os.path.join(BASE_DIR, 'ml', 'models', 'model_info.json')
 
 ALLOWED_ROLES = ('STUDENT', 'TEACHER')
 CEFR_LEVELS = ('A1', 'A2', 'B1', 'B2', 'C1', 'C2')
@@ -37,13 +50,14 @@ def close_db(exception=None):
 
 
 def init_db():
-    if os.path.exists(DATABASE):
-        return
+    is_new = not os.path.exists(DATABASE)
     with app.app_context():
         db = get_db()
-        with open('schema.sql', 'r', encoding='utf-8') as f:
+        # safe on an existing database: CREATE TABLE IF NOT EXISTS only adds missing tables
+        with open(SCHEMA_PATH, 'r', encoding='utf-8') as f:
             db.executescript(f.read())
-        seed_data(db)
+        if is_new:
+            seed_data(db)
         db.commit()
 
 
@@ -215,6 +229,20 @@ def teacher_owns_lesson(db, lesson_id, uid):
     return db.execute('''SELECT 1 FROM lessons l JOIN courses c ON l.course_id = c.id
                          WHERE l.id = ? AND c.teacher_id = ?''',
                       (lesson_id, uid)).fetchone() is not None
+
+
+def now_str():
+    return datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+
+
+def log_activity(db, student_id, course_id, event_type, material_id=None):
+    # activity logging must never break the page for the student
+    try:
+        db.execute('INSERT INTO activity_log (student_id, course_id, material_id, event_type, created_at) '
+                   'VALUES (?, ?, ?, ?, ?)', (student_id, course_id, material_id, event_type, now_str()))
+        db.commit()
+    except sqlite3.Error:
+        db.rollback()
 
 
 # --- WIDOK GŁÓWNY & WYSZUKIWARKA ---
@@ -421,7 +449,31 @@ def profile():
             flash('Hasło zostało zmienione pomyślnie.', 'success')
             return redirect(url_for('profile'))
 
-    return render_template('profile.html', user=user)
+        elif action == 'update_prediction_data' and user['role'] == 'STUDENT':
+            values = {}
+            for name in PROFILE_FIELDS:
+                label, options = CATEGORY_FIELDS[name]
+                raw = request.form.get(name) or ''
+                if raw and raw not in [code for code, _ in options]:
+                    flash(f'Niedozwolona wartość w polu "{label}".', 'danger')
+                    return redirect(url_for('profile'))
+                values[name] = raw or None  # every field is optional
+            db.execute('''INSERT INTO student_profiles (user_id, age_band, highest_education, gender, disability, updated_at)
+                          VALUES (?, ?, ?, ?, ?, ?)
+                          ON CONFLICT(user_id) DO UPDATE SET age_band = excluded.age_band,
+                              highest_education = excluded.highest_education, gender = excluded.gender,
+                              disability = excluded.disability, updated_at = excluded.updated_at''',
+                       (uid, values['age_band'], values['highest_education'], values['gender'],
+                        values['disability'], now_str()))
+            db.commit()
+            flash('Dane do prognozy zostały zapisane.', 'success')
+            return redirect(url_for('profile'))
+
+    prediction_profile = None
+    if user['role'] == 'STUDENT':
+        prediction_profile = db.execute('SELECT * FROM student_profiles WHERE user_id = ?', (uid,)).fetchone()
+    return render_template('profile.html', user=user, prediction_profile=prediction_profile,
+                           category_fields=CATEGORY_FIELDS, profile_fields=PROFILE_FIELDS)
 
 
 # --- PANEL UCZNIA ---
@@ -585,6 +637,9 @@ def course_lessons(course_id):
         flash('Nie masz dostępu do tego kursu. Zapisz się, aby przeglądać lekcje.', 'danger')
         return redirect(url_for('index'))
 
+    if role == 'STUDENT':
+        log_activity(db, uid, course_id, 'LESSON_VIEW')
+
     lessons = db.execute(
         'SELECT * FROM lessons WHERE course_id = ? ORDER BY sort_order, id',
         (course_id,)
@@ -601,6 +656,36 @@ def course_lessons(course_id):
                            course=course, lessons=lessons,
                            materials_by_lesson=materials_by_lesson,
                            can_edit=is_owner_teacher)
+
+
+# materials are opened through this route, so the platform knows about student activity
+@app.route('/material/<int:material_id>/open')
+def open_material(material_id):
+    if not session.get('user_id'):
+        return redirect(url_for('login'))
+
+    db = get_db()
+    uid = session['user_id']
+    role = session.get('role')
+    material = db.execute('''SELECT m.resource_url, l.course_id, c.teacher_id FROM materials m
+                             JOIN lessons l ON m.lesson_id = l.id JOIN courses c ON l.course_id = c.id
+                             WHERE m.id = ?''', (material_id,)).fetchone()
+    if material is None:
+        flash('Materiał nie istnieje.', 'danger')
+        return redirect(url_for('index'))
+
+    if role == 'STUDENT':
+        enrolled = db.execute('SELECT 1 FROM enrollments WHERE student_id = ? AND course_id = ?',
+                              (uid, material['course_id'])).fetchone()
+        if enrolled is None:
+            flash('Nie masz dostępu do tego materiału.', 'danger')
+            return redirect(url_for('index'))
+        log_activity(db, uid, material['course_id'], 'MATERIAL_OPEN', material_id)
+    elif not (role == 'ADMIN' or (role == 'TEACHER' and material['teacher_id'] == uid)):
+        flash('Nie masz dostępu do tego materiału.', 'danger')
+        return redirect(url_for('index'))
+
+    return redirect(material['resource_url'])
 
 
 # --- PANEL LEKTORA ---
@@ -912,6 +997,289 @@ def send_message():
     return redirect(request.referrer or url_for('index'))
 
 
+# --- AI MODEL: STUDENT SUCCESS PREDICTION ---
+def load_model():
+    try:
+        model = joblib.load(MODEL_PATH)
+        with open(MODEL_INFO_PATH, 'r', encoding='utf-8') as f:
+            info = json.load(f)
+        return model, info, None
+    except Exception as e:
+        return None, None, f'{type(e).__name__}: {e}'
+
+
+PREDICTION_MODEL, MODEL_INFO, MODEL_ERROR = load_model()
+
+CLASS_DESCRIPTIONS = {
+    'good': 'Słuchacz prawdopodobnie ukończy kurs z wyróżnieniem.',
+    'average': 'Słuchacz prawdopodobnie zaliczy kurs.',
+    'at_risk': 'Słuchacz może nie zaliczyć kursu albo z niego zrezygnować. Warto się z nim skontaktować.',
+}
+
+# name: (label, min, max, integers only)
+NUMERIC_FIELDS = {
+    'avg_score_90': ('Średni wynik z prac (0-100 pkt)', 0, 100, False),
+    'submitted_90': ('Liczba oddanych prac', 0, 20, True),
+    'missed_90': ('Liczba nieoddanych prac', 0, 20, True),
+    'clicks_90': ('Liczba kliknięć w materiały', 0, 50000, True),
+    'active_days_90': ('Liczba dni z aktywnością na platformie', 0, 200, True),
+    'num_prev_attempts': ('Liczba wcześniejszych podejść do kursu', 0, 10, True),
+    'studied_credits': ('Punkty wszystkich kursów słuchacza', 30, 700, True),
+    'days_registered_before_start': ('Ile dni przed startem kursu był zapis', -200, 400, True),
+}
+CATEGORY_FIELDS = {
+    'age_band': ('Wiek', [('0-35', 'do 35 lat'), ('35-55', '35-55 lat'), ('55<=', '55 lat i więcej')]),
+    'highest_education': ('Wykształcenie', [
+        ('No Formal quals', 'brak formalnego wykształcenia'),
+        ('Lower Than A Level', 'niższe niż średnie'),
+        ('A Level or Equivalent', 'średnie (matura)'),
+        ('HE Qualification', 'wyższe (licencjat, inżynier)'),
+        ('Post Graduate Qualification', 'magisterskie lub podyplomowe'),
+    ]),
+    'gender': ('Płeć', [('F', 'kobieta'), ('M', 'mężczyzna')]),
+    'disability': ('Zgłoszona niepełnosprawność', [('N', 'nie'), ('Y', 'tak')]),
+}
+# the form must offer exactly the categories the model was trained on
+for _field, _expected in [('age_band', ft.AGE_BANDS), ('highest_education', ft.EDUCATION_LEVELS),
+                          ('gender', ft.GENDERS), ('disability', ft.DISABILITY_VALUES)]:
+    assert [code for code, _ in CATEGORY_FIELDS[_field][1]] == _expected, _field
+
+# fields the student fills in the profile (the rest comes from activity or the teacher)
+PROFILE_FIELDS = ['age_band', 'highest_education', 'gender', 'disability']
+
+HISTORY_ORDER = {
+    'newest': 'p.created_at DESC, p.id DESC',
+    'oldest': 'p.created_at ASC, p.id ASC',
+    'probability': 'p.probability DESC, p.id DESC',
+}
+
+
+def validate_prediction_form(form, db):
+    errors, values = [], {}
+
+    for name, (label, low, high, integer) in NUMERIC_FIELDS.items():
+        raw = (form.get(name) or '').strip().replace(',', '.')
+        if raw == '':
+            errors.append(f'Pole "{label}" jest wymagane.')
+            continue
+        try:
+            number = float(raw)
+        except ValueError:
+            errors.append(f'Pole "{label}" musi być liczbą.')
+            continue
+        if integer and not number.is_integer():
+            errors.append(f'Pole "{label}" musi być liczbą całkowitą.')
+            continue
+        if not low <= number <= high:
+            errors.append(f'Pole "{label}" musi mieć wartość od {low} do {high}.')
+            continue
+        values[name] = int(number) if integer else round(number, 1)
+
+    for name, (label, options) in CATEGORY_FIELDS.items():
+        raw = form.get(name) or ''
+        if raw == '':
+            errors.append(f'Pole "{label}" jest wymagane.')
+        elif raw not in [code for code, _ in options]:
+            errors.append(f'Niedozwolona wartość w polu "{label}".')
+        else:
+            values[name] = raw
+
+    if not errors:
+        if values['avg_score_90'] > 0 and values['submitted_90'] == 0:
+            errors.append('Średni wynik większy od 0 wymaga co najmniej jednej oddanej pracy.')
+        if (values['clicks_90'] > 0) != (values['active_days_90'] > 0):
+            errors.append('Liczba kliknięć i liczba dni z aktywnością muszą być obie równe 0 albo obie większe od 0.')
+        if values['active_days_90'] > ft.PREDICTION_DAY + max(values['days_registered_before_start'], 0) + 1:
+            errors.append('Liczba dni z aktywnością nie może być większa niż liczba dni od zapisu do 90. dnia kursu.')
+
+    student_id = None
+    raw_student = (form.get('student_id') or '').strip()
+    if raw_student:
+        row = db.execute('SELECT id FROM users WHERE id = ? AND role = "STUDENT"', (raw_student,)).fetchone()
+        if row is None:
+            errors.append('Wybrany słuchacz nie istnieje.')
+        else:
+            student_id = row['id']
+
+    return values, student_id, errors
+
+
+def predict_student(values):
+    row = pd.DataFrame([values])[ft.FEATURES]
+    predicted = PREDICTION_MODEL.predict(row)[0]
+    probabilities = dict(zip(PREDICTION_MODEL.classes_, PREDICTION_MODEL.predict_proba(row)[0]))
+    return {
+        'prediction': predicted,
+        'label': ft.CLASS_LABELS_PL[predicted],
+        'description': CLASS_DESCRIPTIONS[predicted],
+        'probability': float(probabilities[predicted]),
+        'all': [(c, ft.CLASS_LABELS_PL[c], float(probabilities[c])) for c in ft.CLASSES],
+    }
+
+
+def model_label():
+    return f"{MODEL_INFO['model_name']} ({MODEL_INFO['trained_at'][:10]})"
+
+
+def platform_data(db, teacher_id, student_id, course_id):
+    # features Yo-Lingo knows about the student: profile data and activity in the first 90 days of the course
+    if not student_id or not course_id:
+        return {}, [], 'Aby pobrać dane z platformy, wybierz słuchacza i kurs.'
+    if not teacher_owns_course(db, course_id, teacher_id):
+        return {}, [], 'Dane można pobrać tylko dla własnego kursu.'
+    enrollment = db.execute('SELECT enrollment_date FROM enrollments WHERE student_id = ? AND course_id = ?',
+                            (student_id, course_id)).fetchone()
+    if enrollment is None:
+        return {}, [], 'Wybrany słuchacz nie jest zapisany na ten kurs.'
+
+    values, notes = {}, []
+    profile = db.execute('SELECT * FROM student_profiles WHERE user_id = ?', (student_id,)).fetchone()
+    for name in PROFILE_FIELDS:
+        if profile is not None and profile[name]:
+            values[name] = profile[name]
+    missing = [CATEGORY_FIELDS[name][0].lower() for name in PROFILE_FIELDS if name not in values]
+    if missing:
+        notes.append('Słuchacz nie uzupełnił w profilu: ' + ', '.join(missing) + '.')
+
+    # day 0 is the enrollment date, because Yo-Lingo courses have no fixed start date
+    start = datetime.strptime(enrollment['enrollment_date'][:19], '%Y-%m-%d %H:%M:%S')
+    end = min(start + timedelta(days=ft.PREDICTION_DAY), datetime.now())
+    activity = db.execute('''SELECT COUNT(*) AS clicks, COUNT(DISTINCT date(created_at)) AS days
+                             FROM activity_log WHERE student_id = ? AND course_id = ?
+                             AND created_at >= ? AND created_at <= ?''',
+                          (student_id, course_id, start.strftime('%Y-%m-%d %H:%M:%S'),
+                           end.strftime('%Y-%m-%d %H:%M:%S'))).fetchone()
+    values['clicks_90'] = activity['clicks']
+    values['active_days_90'] = activity['days']
+    elapsed = (end - start).days
+    if elapsed < ft.PREDICTION_DAY:
+        notes.append(f'Od zapisu na kurs minęło {elapsed} dni, więc aktywność obejmuje krótszy okres niż '
+                     f'{ft.PREDICTION_DAY} dni.')
+    return values, notes, None
+
+
+def load_history(db, teacher_id, class_filter, order):
+    query = '''SELECT p.*, s.first_name || " " || s.last_name AS student_name
+               FROM predictions p LEFT JOIN users s ON p.student_id = s.id
+               WHERE p.teacher_id = ?'''
+    params = [teacher_id]
+    if class_filter in ft.CLASSES:
+        query += ' AND p.prediction = ?'
+        params.append(class_filter)
+    query += ' ORDER BY ' + HISTORY_ORDER.get(order, HISTORY_ORDER['newest']) + ' LIMIT 50'
+    history = []
+    for row in db.execute(query, params).fetchall():
+        item = dict(row)
+        item['inputs'] = json.loads(row['input_data'])
+        item['label'] = ft.CLASS_LABELS_PL.get(row['prediction'], row['prediction'])
+        history.append(item)
+    return history
+
+
+@app.route('/teacher/prediction', methods=['GET', 'POST'])
+def teacher_prediction():
+    if session.get('role') != 'TEACHER':
+        return redirect(url_for('login'))
+
+    db = get_db()
+    uid = session['user_id']
+    result = None
+    form_values = request.form.to_dict() if request.method == 'POST' else {}
+    prefilled = []
+
+    if request.method == 'POST' and request.form.get('action') == 'prefill':
+        values, notes, error = platform_data(db, uid, request.form.get('student_id', type=int),
+                                             request.form.get('course_id', type=int))
+        if error:
+            flash(error, 'warning')
+        else:
+            form_values.update({name: str(value) for name, value in values.items()})
+            prefilled = list(values)
+            flash(f'Pobrano z platformy {len(values)} z {len(ft.FEATURES)} pól. Pozostałe pola uzupełnij ręcznie.',
+                  'success')
+            for note in notes:
+                flash(note, 'warning')
+
+    elif request.method == 'POST':
+        if PREDICTION_MODEL is None:
+            flash('Model AI jest niedostępny, więc nie można wykonać prognozy. Sprawdź plik ml/models/model.joblib.', 'danger')
+        else:
+            values, student_id, errors = validate_prediction_form(request.form, db)
+            for error in errors:
+                flash(error, 'danger')
+            if not errors:
+                try:
+                    result = predict_student(values)
+                except Exception:
+                    result = None
+                    flash('Nie udało się wykonać prognozy dla podanych danych.', 'danger')
+
+            if result:
+                try:
+                    db.execute('''INSERT INTO predictions
+                                  (created_at, teacher_id, student_id, input_data, model_name, prediction, probability)
+                                  VALUES (?, ?, ?, ?, ?, ?, ?)''',
+                               (datetime.now().strftime('%Y-%m-%d %H:%M:%S'), uid, student_id,
+                                json.dumps(values, ensure_ascii=False), model_label(),
+                                result['prediction'], result['probability']))
+                    db.commit()
+                    result['saved'] = True
+                    flash('Prognoza została zapisana w bazie danych.', 'success')
+                except sqlite3.Error:
+                    db.rollback()
+                    result['saved'] = False
+                    flash('Nie udało się zapisać prognozy w bazie danych. Wynik poniżej nie został zapisany.', 'danger')
+
+    class_filter = request.args.get('class', '')
+    order = request.args.get('order', 'newest')
+    try:
+        history = load_history(db, uid, class_filter, order)
+    except sqlite3.Error:
+        history = []
+        flash('Nie udało się odczytać historii prognoz z bazy danych.', 'danger')
+
+    students = db.execute('SELECT id, first_name, last_name FROM users WHERE role = "STUDENT" ORDER BY last_name').fetchall()
+    courses = db.execute('SELECT id, title FROM courses WHERE teacher_id = ? ORDER BY title', (uid,)).fetchall()
+
+    return render_template('prediction.html',
+                           model_info=MODEL_INFO, model_error=MODEL_ERROR,
+                           numeric_fields=NUMERIC_FIELDS, category_fields=CATEGORY_FIELDS,
+                           students=students, courses=courses, prefilled=prefilled,
+                           result=result, form_values=form_values,
+                           history=history, class_filter=class_filter, order=order,
+                           class_labels=ft.CLASS_LABELS_PL, features=ft.FEATURES,
+                           prediction_day=ft.PREDICTION_DAY)
+
+
+@app.route('/teacher/predictions.csv')
+def export_predictions():
+    if session.get('role') != 'TEACHER':
+        return redirect(url_for('login'))
+
+    try:
+        rows = get_db().execute('''SELECT p.*, s.first_name || " " || s.last_name AS student_name
+                                   FROM predictions p LEFT JOIN users s ON p.student_id = s.id
+                                   WHERE p.teacher_id = ? ORDER BY p.created_at, p.id''',
+                                (session['user_id'],)).fetchall()
+    except sqlite3.Error:
+        flash('Nie udało się odczytać prognoz z bazy danych.', 'danger')
+        return redirect(url_for('teacher_prediction'))
+
+    out = io.StringIO()
+    writer = csv.writer(out, delimiter=';')
+    writer.writerow(['id', 'created_at', 'student', 'model_name', 'prediction', 'prediction_label', 'probability']
+                    + ft.FEATURES)
+    for row in rows:
+        inputs = json.loads(row['input_data'])
+        writer.writerow([row['id'], row['created_at'], row['student_name'] or '', row['model_name'],
+                         row['prediction'], ft.CLASS_LABELS_PL.get(row['prediction'], ''),
+                         f"{row['probability']:.4f}"] + [inputs.get(name, '') for name in ft.FEATURES])
+
+    # BOM so that Excel reads Polish characters correctly
+    return Response('\ufeff' + out.getvalue(), mimetype='text/csv',
+                    headers={'Content-Disposition': 'attachment; filename=predictions.csv'})
+
+
 # --- PANEL ADMINISTRATORA ---
 @app.route('/admin/dashboard')
 def admin_dashboard():
@@ -965,5 +1333,9 @@ def delete_course(course_id):
 
 if __name__ == '__main__':
     init_db()
+    if MODEL_ERROR:
+        print(f'[AI] Model not loaded: {MODEL_ERROR}')
+    else:
+        print(f'[AI] Model loaded: {model_label()}')
     debug_mode = os.environ.get('FLASK_DEBUG', '0') == '1'
     app.run(debug=debug_mode, port=5000)
